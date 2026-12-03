@@ -618,6 +618,8 @@ class Window(QMainWindow):
     def show_history(self):
         row = self.selected_row()
         versions = self.store.versions(self.account, row.asset.id)
+        catalog = self.store.uploads(self.account, row.asset.id)
+        live_ids = {upload.id for upload in catalog} if catalog is not None else None
         paths = {}
         for version in versions:
             paths.setdefault(version.path, version)
@@ -629,7 +631,8 @@ class Window(QMainWindow):
             layout.addWidget(QLabel("No saved downloads for this pack."))
         for index, version in enumerate(paths.values()):
             path = version.path
-            label = "Current  ·  " if version.current else ""
+            current = version.current and (live_ids is None or version.upload in live_ids)
+            label = "Current  ·  " if current else ""
             filename = f"{version.manifest.filename} (extracted)" if version.manifest else path.name
             files.addItem(f"{label}{date_label(version.saved_at)}  ·  {filename}")
             files.item(index).setToolTip(str(path))

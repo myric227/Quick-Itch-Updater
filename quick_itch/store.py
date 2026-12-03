@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS assets (
 CREATE TABLE IF NOT EXISTS versions (
     account INTEGER NOT NULL, asset INTEGER NOT NULL, upload INTEGER NOT NULL,
     revision TEXT NOT NULL, size INTEGER, digest TEXT NOT NULL, path TEXT NOT NULL,
-    saved_at TEXT NOT NULL, manifest TEXT, current INTEGER NOT NULL DEFAULT 0,
+    saved_at TEXT NOT NULL, manifest TEXT, current INTEGER NOT NULL DEFAULT 0, source_filename TEXT,
     PRIMARY KEY (account, asset, upload, revision)
 );
 CREATE TABLE IF NOT EXISTS pending_replacements (
@@ -63,6 +63,15 @@ class Version:
     saved_at: str
     manifest: ExtractedManifest | None
     current: bool
+    source_filename: str | None = None
+
+    @property
+    def folder(self):
+        return self.path if self.manifest is not None else self.path.parent
+
+    @property
+    def filename(self):
+        return self.source_filename or (self.manifest.filename if self.manifest is not None else self.path.name)
 
 
 @dataclass(frozen=True)
@@ -88,6 +97,7 @@ class DownloadRecord:
     account: int
     asset: int
     upload: Upload
+    predecessor: Version | None = None
 
     def begin(self, root, backup, previous):
         fingerprint = BackupFingerprint(previous.path, previous.digest, previous.manifest)
@@ -99,7 +109,7 @@ class DownloadRecord:
                   json.dumps(asdict(fingerprint), default=str)))
 
     def save(self, download):
-        self.store.save_version(self.account, self.asset, self.upload, download)
+        self.store.save_version(self.account, self.asset, self.upload, download, self.predecessor)
 
     def finish(self):
         self.store.clear_replacement(self.account, self.asset, self.upload.id)
@@ -117,6 +127,7 @@ class Store:
             for table, column, definition in (("assets", "storage_mode", "TEXT"), ("assets", "default_folder", "TEXT"),
                                               ("versions", "manifest", "TEXT"),
                                               ("versions", "current", "INTEGER NOT NULL DEFAULT 0"),
+                                              ("versions", "source_filename", "TEXT"),
                                               ("pending_replacements", "previous", "TEXT")):
                 columns = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})")}
                 if column not in columns:
@@ -237,10 +248,18 @@ class Store:
             rows = connection.execute("""
                 SELECT * FROM versions WHERE account = ? AND asset = ? ORDER BY saved_at DESC, rowid DESC
             """, (account, asset)).fetchall()
-        return [Version(row["upload"], row["revision"], row["size"], row["digest"], Path(row["path"]),
-                        row["saved_at"], ExtractedManifest(**json.loads(row["manifest"])) if row["manifest"] else None,
-                        bool(row["current"]))
-                for row in rows]
+        versions = []
+        owners = {}
+        for row in rows:
+            version = Version(row["upload"], row["revision"], row["size"], row["digest"], Path(row["path"]),
+                              row["saved_at"], ExtractedManifest(**json.loads(row["manifest"])) if row["manifest"] else None,
+                              bool(row["current"]), row["source_filename"])
+            # Older databases can have two upload IDs claiming the same managed folder.
+            if version.current:
+                owners.setdefault(version.folder, version.upload)
+            if owners.get(version.folder, version.upload) == version.upload:
+                versions.append(version)
+        return versions
 
     def recover_downloads(self, account, asset):
         with self.connect() as connection:
@@ -272,9 +291,17 @@ class Store:
             connection.execute("DELETE FROM pending_replacements WHERE account = ? AND asset = ? AND upload = ?",
                                (account, asset, upload))
 
-    def save_version(self, account, asset, upload, download):
+    def save_version(self, account, asset, upload, download, predecessor=None):
         manifest = json.dumps(asdict(download.manifest)) if download.manifest is not None else None
         with self.connect() as connection:
+            if predecessor is not None:
+                folder = download.path if download.manifest is not None else download.path.parent
+                if folder == predecessor.folder:
+                    connection.execute("DELETE FROM versions WHERE account = ? AND asset = ? AND upload = ? AND revision = ?",
+                                       (account, asset, predecessor.upload, predecessor.revision))
+                else:
+                    connection.execute("UPDATE versions SET current = 0 WHERE account = ? AND asset = ? AND upload = ? AND revision = ?",
+                                       (account, asset, predecessor.upload, predecessor.revision))
             if download.current:
                 if download.replaced or not download.created:
                     connection.execute("DELETE FROM versions WHERE account = ? AND asset = ? AND upload = ? AND current = 1",
@@ -283,9 +310,10 @@ class Store:
                     connection.execute("UPDATE versions SET current = 0 WHERE account = ? AND asset = ? AND upload = ? AND current = 1",
                                        (account, asset, upload.id))
             connection.execute("""
-                INSERT OR REPLACE INTO versions (account, asset, upload, revision, size, digest, path, saved_at, manifest, current)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT OR REPLACE INTO versions
+                    (account, asset, upload, revision, size, digest, path, saved_at, manifest, current, source_filename)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (account, asset, upload.id, upload.revision, upload.size, download.digest,
-                  str(download.path), utc_now(), manifest, download.current))
+                  str(download.path), utc_now(), manifest, download.current, upload.filename))
             connection.execute("UPDATE pending_replacements SET committed = 1 WHERE account = ? AND asset = ? AND upload = ?",
                                (account, asset, upload.id))

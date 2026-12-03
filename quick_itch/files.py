@@ -278,10 +278,17 @@ def download_version(client, upload, destination, earlier, progress, mode=EXTRAC
         checksum = digest.hexdigest()
         current = next((entry for entry in earlier if entry.current), None)
         candidates = [current] if current is not None else earlier
+        extract_requested = mode == EXTRACT_ZIPS and package.suffix.lower() == ".zip"
         for entry in candidates:
-            if entry.digest != checksum or not version_available(entry.path, entry.manifest):
+            if entry.digest != checksum or extract_requested != (entry.manifest is not None):
                 continue
-            if entry.manifest is None:
+            if entry.current:
+                folder = entry.path if entry.manifest is not None else entry.path.parent
+                if folder.parent != destination or not matches_download(folder, entry):
+                    continue
+            elif not version_available(entry.path, entry.manifest):
+                continue
+            elif entry.manifest is None:
                 with entry.path.open("rb") as file:
                     if hashlib.file_digest(file, "sha256").hexdigest() != checksum:
                         continue
@@ -291,7 +298,7 @@ def download_version(client, upload, destination, earlier, progress, mode=EXTRAC
             return download
         manifest = None
         contents = working / "extraction"
-        if mode == EXTRACT_ZIPS and package.suffix.lower() == ".zip":
+        if extract_requested:
             try:
                 manifest = extract_zip(package, contents)
             except ArchiveNeedsOriginal:

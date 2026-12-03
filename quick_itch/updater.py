@@ -1,3 +1,4 @@
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 import logging
 from pathlib import Path
@@ -32,6 +33,23 @@ class CheckResult:
     pending: dict = field(default_factory=dict)
     errors: list[tuple[str, str]] = field(default_factory=list)
     retained_backups: list[Path] = field(default_factory=list)
+
+
+def upload_histories(uploads, versions):
+    live_ids = {upload.id for upload in uploads}
+    name_counts = Counter(upload.filename.casefold() for upload in uploads)
+    histories = defaultdict(list)
+    retired = {}
+    for version in versions:  # Newest save first.
+        if version.upload in live_ids:
+            histories[version.upload].append(version)
+        elif version.current:
+            retired.setdefault(version.filename.casefold(), version)
+    for upload in uploads:
+        name = upload.filename.casefold()
+        if not histories[upload.id] and name_counts[name] == 1 and name in retired:
+            histories[upload.id].append(retired[name])
+    return histories
 
 
 class Updater:
@@ -89,15 +107,15 @@ class Updater:
         hidden = self.store.hidden_uploads(account, asset)
         visible = [upload for upload in uploads if upload.id not in hidden]
         wanted = {upload.id: upload.revision for upload in visible}
-        versions = self.store.versions(account, asset)
-        current_uploads = {version.upload for version in versions if version.current}
-        for version in versions:
-            if version.upload not in wanted or (version.upload in current_uploads and not version.current):
-                continue
-            if version.revision == wanted[version.upload] and not version_available(version.path, version.manifest):
-                missing.add((version.upload, version.revision))
-            else:
-                saved.setdefault(version.upload, {})[version.revision] = version.size
+        histories = upload_histories(uploads, self.store.versions(account, asset))
+        for upload_id, revision in wanted.items():
+            history = histories[upload_id]
+            current = [version for version in history if version.current]
+            for version in current or history:
+                if version.revision == revision and not version_available(version.path, version.manifest):
+                    missing.add((upload_id, revision))
+                else:
+                    saved.setdefault(upload_id, {})[version.revision] = version.size
         changes = pending_changes(visible, saved, missing)
         date = None
         if not uploads:
@@ -172,6 +190,7 @@ class Updater:
                     file_number += len(selected)
                     continue
                 current = {upload.revision: upload for upload in changes}
+                catalog = self.store.uploads(account, asset)
                 mode = row.storage_mode or self.store.setting("storage_mode") or EXTRACT_ZIPS
                 for selected_upload in selected.values():
                     file_number += 1
@@ -182,12 +201,12 @@ class Updater:
                         continue
                     progress(file_number, total_files, upload.label, 0, None)
                     try:
-                        earlier = [entry for entry in self.store.versions(account, asset)
-                                   if entry.upload == upload.id]
+                        earlier = upload_histories(catalog, self.store.versions(account, asset))[upload.id]
+                        predecessor = earlier[0] if earlier and earlier[0].upload != upload.id else None
                         download = download_version(
                             client, upload, destination, earlier,
                             lambda received, total: progress(file_number, total_files, upload.label, received, total),
-                            mode, record=DownloadRecord(self.store, account, asset, upload),
+                            mode, record=DownloadRecord(self.store, account, asset, upload, predecessor),
                         )
                     except (ItchError, FileSafetyError) as error:
                         message = str(error)

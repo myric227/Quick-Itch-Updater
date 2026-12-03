@@ -18,6 +18,7 @@ A Windows desktop app that checks the itch.io asset packs you choose and keeps t
 - Search by pack title, creator, or URL. Click a column header to sort. **Needs attention** shows available downloads, missing files, and failed checks.
 - Double-click a pack name to open its itch.io page. Use **Manage Files** to hide individual uploads. New uploads appear for review automatically.
 - Extract-only is the default. Future updates replace the previous managed copy after verification. Local edits and older dated folders are preserved. Use **Pack Settings** to choose a folder or keep compressed archives instead.
+- When a creator replaces an upload, the updater reuses its verified folder if the filename still identifies a single file in the pack. Separate uploads that share a filename keep separate folders.
 - **Retry Failed Downloads** retries eligible files from the current session. If you own a pack through a bundle, claim it on itch.io before refreshing the library.
 - Classic web uploads use file metadata for update detection. A same-size replacement can be missed when itch.io reports no metadata change.
 

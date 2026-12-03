@@ -1,10 +1,11 @@
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 import io
 from pathlib import Path
 import stat
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
 
 import httpx
@@ -44,6 +45,122 @@ class Transfer:
 
 
 class UpdateTests(unittest.TestCase):
+    def test_reuploaded_filename_keeps_one_verified_folder_across_id_changes(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            store = Store(root / "library.db")
+            store.import_library(1, [Asset(1, "Pack", "Creator", "", (99,))])
+            store.track(1, 1, True)
+            store.set_setting("download_root", str(root / "downloads"))
+            client = Mock()
+            updater = Updater(store, Mock(), lambda _: nullcontext(client))
+
+            def download(upload, data, *, interrupted=False):
+                client.uploads.return_value = [upload]
+                client.open_download = Transfer(data, interrupted).open_download
+                return updater.download_many(1, [(1, upload)], lambda *_: None)
+
+            first = archive_bytes()
+            original = hosted_upload(first)
+            self.assertEqual(download(original, first).saved, 1)
+            folder = store.versions(1, 1)[0].path
+            identical = replace(original, id=46)
+            self.assertEqual(download(identical, first).duplicates, 1)
+            self.assertEqual([v.upload for v in store.versions(1, 1)], [46])
+            second = archive_bytes(contents=b"new version")
+            changed = replace(hosted_upload(second), id=47)
+            self.assertTrue(download(changed, second, interrupted=True).errors)
+            self.assertEqual([v.upload for v in store.versions(1, 1)], [46])
+            result = download(changed, second)
+            self.assertEqual((result.saved, result.pending), (1, {1: {}}))
+            self.assertEqual(list(folder.parent.iterdir()), [folder])
+            self.assertEqual((folder / "asset.txt").read_bytes(), b"new version")
+            self.assertFalse(updater.check(1).pending[1])
+
+            # An identical re-upload must still preserve a same-size local edit.
+            (folder / "asset.txt").write_bytes(b"local edits")
+            result = download(replace(changed, id=48), second)
+            self.assertEqual(result.preserved, 1)
+            self.assertEqual((folder / "asset.txt").read_bytes(), b"local edits")
+            self.assertEqual((store.versions(1, 1)[0].path / "asset.txt").read_bytes(), b"new version")
+
+    def test_two_live_uploads_with_same_name_never_claim_a_retired_copy(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            store = Store(root / "library.db")
+            store.import_library(1, [Asset(1, "Pack", "Creator", "", (99,))])
+            store.track(1, 1, True)
+            store.set_pack_settings(1, 1, str(root / "pack"), KEEP_ARCHIVES)
+            data = archive_bytes()
+            original = hosted_upload(data)
+            saved = download_version(Transfer(data), original, root / "pack", [], lambda *_: None,
+                                     KEEP_ARCHIVES, record=DownloadRecord(store, 1, 1, original))
+            visible, hidden = replace(original, id=46), replace(original, id=47)
+            store.set_upload_visibility(1, 1, {47: False})
+            client = Mock()
+            client.uploads.return_value = [visible, hidden]
+            client.open_download = Transfer(data).open_download
+            updater = Updater(store, Mock(), lambda _: nullcontext(client))
+            self.assertEqual(updater.check(1).pending[1], {visible: "New file"})
+            result = updater.download_many(1, [(1, visible)], lambda *_: None)
+            self.assertEqual((result.saved, result.duplicates), (1, 0))
+            self.assertNotEqual(store.versions(1, 1)[0].folder, saved.path.parent)
+            self.assertEqual(saved.path.read_bytes(), data)
+
+    def test_existing_records_sharing_a_folder_follow_the_latest_owner(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            store = Store(root / "library.db")
+            store.import_library(1, [Asset(1, "Pack", "Creator", "", (99,))])
+            store.track(1, 1, True)
+            store.set_pack_settings(1, 1, str(root / "pack"), None)
+            data = archive_bytes()
+            original = hosted_upload(data)
+            folder = download_version(Transfer(data), original, root / "pack", [], lambda *_: None,
+                                      record=DownloadRecord(store, 1, 1, original)).path
+            # Recreate the old database state after a manual delete and redownload.
+            folder.rename(root / "outside pack")
+            second_data = archive_bytes(contents=b"later")
+            second = replace(hosted_upload(second_data), id=46)
+            download_version(Transfer(second_data), second, root / "pack", [], lambda *_: None,
+                             record=DownloadRecord(store, 1, 1, second))
+            with store.connect() as connection:
+                connection.execute("UPDATE versions SET source_filename = NULL")
+            client = Mock()
+            client.uploads.return_value = [original, second]
+            updater = Updater(store, Mock(), lambda _: nullcontext(client))
+            self.assertEqual(updater.check(1).pending[1], {original: "New file"})
+            third = replace(second, id=47)
+            client.uploads.return_value = [third]
+            client.open_download = Transfer(second_data).open_download
+            result = updater.download_many(1, [(1, third)], lambda *_: None)
+            self.assertEqual((result.duplicates, result.pending), (1, {1: {}}))
+            self.assertEqual([v.upload for v in store.versions(1, 1)], [47])
+            self.assertEqual(list(folder.parent.iterdir()), [folder])
+
+    def test_reupload_of_long_filename_applies_changed_storage_mode_in_place(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            store = Store(root / "library.db")
+            store.import_library(1, [Asset(1, "Pack", "Creator", "", (99,))])
+            store.track(1, 1, True)
+            store.set_pack_settings(1, 1, str(root / "pack"), KEEP_ARCHIVES)
+            data = archive_bytes()
+            original = replace(hosted_upload(data), filename="x" * 110 + ".zip")
+            saved = download_version(Transfer(data), original, root / "pack", [], lambda *_: None,
+                                     record=DownloadRecord(store, 1, 1, original))
+            newer = replace(original, id=46)
+            client = Mock()
+            client.uploads.return_value = [newer]
+            client.open_download = Transfer(data).open_download
+            updater = Updater(store, Mock(), lambda _: nullcontext(client))
+            result = updater.download_many(1, [(1, newer)], lambda *_: None)
+            self.assertEqual((result.saved, result.pending), (1, {1: {}}))
+            current = store.versions(1, 1)[0]
+            self.assertEqual(current.folder, saved.path)
+            self.assertEqual(current.path.read_bytes(), data)
+            self.assertEqual(list(current.folder.iterdir()), [current.path])
+
     def test_revision_comparison(self):
         build = Upload(5, "file.zip", 100, "build", 99, build_id=20)
         metadata_only = Upload(5, "renamed.zip", 100, "build", 99, build_id=20, updated_at="later")
