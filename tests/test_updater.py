@@ -45,6 +45,49 @@ class Transfer:
 
 
 class UpdateTests(unittest.TestCase):
+    def test_replacing_a_pack_reports_extraction_and_verification_after_transfer(self):
+        old_contents = b"a" * (1024 * 1024)
+        new_contents = b"b" * (2 * 1024 * 1024)
+        first = archive_bytes(contents=old_contents, compression=ZIP_DEFLATED)
+        second = archive_bytes(contents=new_contents, compression=ZIP_DEFLATED)
+        original, update = hosted_upload(first), hosted_upload(second, "later")
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            store = Store(root / "library.db")
+            destination = root / "downloads"
+            store.import_library(1, [Asset(1, "Pack", "Creator", "", (99,))])
+            store.track(1, 1, True)
+            store.set_pack_settings(1, 1, str(destination), None)
+            download_version(Transfer(first), original, destination, [], lambda *_: None,
+                             record=DownloadRecord(store, 1, 1, original))
+            client = Mock()
+            client.uploads.return_value = [update]
+            client.open_download = Transfer(second).open_download
+            updater = Updater(store, Mock(), lambda _: nullcontext(client))
+            events = []
+
+            def report(number, count, label, stage, completed, total, unit="bytes"):
+                self.assertEqual((number, count), (1, 1))
+                events.append((stage, label, completed, total, unit))
+
+            result = updater.download_many(1, [(1, update)], on_stage=report)
+            self.assertEqual((result.saved, result.errors, result.pending), (1, [], {1: {}}))
+            stages = [stage for stage, *_ in events]
+            for stage, size in (("Downloading", len(second)), ("Extracting", len(new_contents)),
+                                ("Verifying existing files", len(old_contents)),
+                                ("Verifying previous copy", len(old_contents))):
+                measured = [(label, completed) for name, label, completed, total, unit in events
+                            if name == stage and total == size and unit == "bytes"]
+                self.assertIn((update.label, size), measured, stage)
+                if stage != "Downloading":
+                    self.assertTrue(any(0 < completed < size for _, completed in measured), stage)
+            self.assertLess(stages.index("Downloading"), stages.index("Extracting"))
+            self.assertLess(stages.index("Extracting"), stages.index("Saving files"))
+            cleanup = stages.index("Cleaning up temporary files")
+            self.assertLess(stages.index("Saving files"), cleanup)
+            self.assertTrue(any(stage == "Checking saved files" and completed == total == 1 and unit == "entries"
+                                for stage, _, completed, total, unit in events[cleanup:]))
+
     def test_reuploaded_filename_keeps_one_verified_folder_across_id_changes(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)

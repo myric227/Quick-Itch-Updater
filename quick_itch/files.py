@@ -1,3 +1,4 @@
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 import hashlib
 from itertools import count
@@ -77,10 +78,28 @@ class SavedDownload:
     retained_backup: Path | None = None
 
 
-def matches_download(root, version):
+def _report(on_stage, stage, completed=0, total=None):
+    if on_stage is not None:
+        on_stage(stage, completed, total)
+
+
+def _hash_file(path, on_stage, stage, completed, total):
+    digest = hashlib.sha256()
+    with path.open("rb") as file:
+        while chunk := file.read(256 * 1024):
+            digest.update(chunk)
+            completed += len(chunk)
+            _report(on_stage, stage, completed, total if completed <= total else None)
+    return digest.hexdigest(), completed
+
+
+def matches_download(root, version, on_stage=None, *, stage="Verifying existing files"):
     """Check that a managed folder contains only the unedited downloaded files."""
+    _report(on_stage, stage)
     try:
         validate_destination(root)
+        completed = 0
+        total = 0
         if version.manifest is None:
             expected = {version.path.name.casefold(): version.digest}
             directories = set()
@@ -91,9 +110,12 @@ def matches_download(root, version):
                 path = PurePosixPath(name)
                 if size is None:
                     directories.add(name.casefold())
-                elif name.casefold() not in expected:
-                    return False
+                else:
+                    if name.casefold() not in expected:
+                        return False
+                    total += size
                 directories.update(parent.as_posix().casefold() for parent in path.parents if parent.parts)
+            _report(on_stage, stage, 0, total)
         folders = [root]
         while folders:
             folder = folders.pop()
@@ -106,9 +128,12 @@ def matches_download(root, version):
                     directories.remove(name)
                     folders.append(item)
                 elif stat.S_ISREG(info.st_mode) and name in expected:
-                    with item.open("rb") as file:
-                        if hashlib.file_digest(file, "sha256").hexdigest() != expected.pop(name):
-                            return False
+                    if version.manifest is None:
+                        total = info.st_size
+                        _report(on_stage, stage, 0, total)
+                    digest, completed = _hash_file(item, on_stage, stage, completed, total)
+                    if digest != expected.pop(name):
+                        return False
                 else:
                     return False
         return not (expected or directories)
@@ -123,11 +148,12 @@ def validate_backup(root, backup):
         raise FileSafetyError("Could not verify the temporary backup folder.")
 
 
-def finish_backup(root, backup, previous):
+def finish_backup(root, backup, previous, on_stage=None):
     if not os.path.lexists(backup):
         return None
     validate_backup(root, backup)
-    if previous is not None and matches_download(backup, previous):
+    if previous is not None and matches_download(backup, previous, on_stage, stage="Verifying previous copy"):
+        _report(on_stage, "Removing previous files")
         shutil.rmtree(backup)
         return None
     label = file_component(root.name)
@@ -152,25 +178,31 @@ def recover_replacement(root, backup):
     backup.rename(root)
 
 
-def version_available(path, manifest):
+def version_available(path, manifest, progress=None):
     try:
         if manifest is None:
             return path.is_file()
         if not path.is_dir():
             return False
-        for relative, size in manifest.entries.items():
+        total = len(manifest.entries)
+        if progress:
+            progress(0, total)
+        for completed, (relative, size) in enumerate(manifest.entries.items(), 1):
             info = path.joinpath(*PurePosixPath(relative).parts).stat()
             if size is None:
                 if not stat.S_ISDIR(info.st_mode):
                     return False
             elif not stat.S_ISREG(info.st_mode) or info.st_size != size:
                 return False
+            if progress:
+                progress(completed, total)
         return True
     except OSError:
         return False
 
 
-def extract_zip(archive_path, destination):
+def extract_zip(archive_path, destination, on_stage=None):
+    _report(on_stage, "Reading ZIP directory")
     try:
         with ZipFile(archive_path) as archive:
             entries = []
@@ -198,10 +230,13 @@ def extract_zip(archive_path, destination):
                 entries.append((member, PurePosixPath(*parts)))
             if any(member.flag_bits & 1 for member, _ in entries):
                 raise ArchiveNeedsOriginal("This ZIP is password-protected.")
-            if sum(member.file_size for member, _ in entries) > shutil.disk_usage(destination.parent).free:
+            total = sum(member.file_size for member, _ in entries if not member.is_dir())
+            if total > shutil.disk_usage(destination.parent).free:
                 raise FileSafetyError("There is insufficient space to extract this ZIP.")
+            _report(on_stage, "Extracting", 0, total)
             destination.mkdir()
             hashes = {}
+            extracted = 0
             for member, relative in entries:
                 output = destination.joinpath(*relative.parts)
                 if member.is_dir():
@@ -213,6 +248,8 @@ def extract_zip(archive_path, destination):
                         while chunk := source.read(256 * 1024):
                             file.write(chunk)
                             digest.update(chunk)
+                            extracted += len(chunk)
+                            _report(on_stage, "Extracting", extracted, total)
                     hashes[relative.as_posix()] = digest.hexdigest()
             return ExtractedManifest(archive_path.name, {relative.as_posix(): None if member.is_dir() else member.file_size
                                                          for member, relative in entries}, hashes)
@@ -222,7 +259,8 @@ def extract_zip(archive_path, destination):
         raise FileSafetyError("The ZIP is damaged and could not be extracted.") from error
 
 
-def replace_current(staging, root, download, previous, record):
+def replace_current(staging, root, download, previous, record, on_stage=None):
+    _report(on_stage, "Saving files")
     backup = root.with_name(f".quick-itch-backup-{uuid4().hex}")
     if record:
         record.begin(root, backup, previous)
@@ -242,7 +280,7 @@ def replace_current(staging, root, download, previous, record):
             record.finish()
         raise
     try:
-        retained = finish_backup(root, backup, previous)
+        retained = finish_backup(root, backup, previous, on_stage)
     except (FileSafetyError, OSError):
         return replace(download, cleanup_pending=True)
     if record:
@@ -250,12 +288,13 @@ def replace_current(staging, root, download, previous, record):
     return replace(download, retained_backup=retained) if retained else download
 
 
-def download_version(client, upload, destination, earlier, progress, mode=EXTRACT_ZIPS, *, record=None):
+def download_version(client, upload, destination, earlier, progress, mode=EXTRACT_ZIPS, *, record=None, on_stage=None):
     destination = validate_destination(destination)
     destination.mkdir(parents=True, exist_ok=True)
     filename = file_component(upload.filename, keep_suffix=True)
-    with TemporaryDirectory(prefix=".quick-itch-", dir=destination) as temporary:
-        working = Path(temporary)
+    with ExitStack() as cleanup:
+        working = Path(cleanup.enter_context(TemporaryDirectory(prefix=".quick-itch-", dir=destination)))
+        cleanup.callback(_report, on_stage, "Cleaning up temporary files")
         transfer = working / "transfer"
         transfer.mkdir()
         package = transfer / filename
@@ -284,14 +323,17 @@ def download_version(client, upload, destination, earlier, progress, mode=EXTRAC
                 continue
             if entry.current:
                 folder = entry.path if entry.manifest is not None else entry.path.parent
-                if folder.parent != destination or not matches_download(folder, entry):
+                if folder.parent != destination or not matches_download(folder, entry, on_stage):
                     continue
-            elif not version_available(entry.path, entry.manifest):
-                continue
-            elif entry.manifest is None:
-                with entry.path.open("rb") as file:
-                    if hashlib.file_digest(file, "sha256").hexdigest() != checksum:
+            else:
+                _report(on_stage, "Verifying existing files")
+                if not version_available(entry.path, entry.manifest):
+                    continue
+                if entry.manifest is None:
+                    existing_digest, _ = _hash_file(entry.path, on_stage, "Verifying existing files", 0, received)
+                    if existing_digest != checksum:
                         continue
+            _report(on_stage, "Saving files")
             download = SavedDownload(entry.path, checksum, entry.manifest, created=False, current=entry.current)
             if record:
                 record.save(download)
@@ -300,9 +342,10 @@ def download_version(client, upload, destination, earlier, progress, mode=EXTRAC
         contents = working / "extraction"
         if extract_requested:
             try:
-                manifest = extract_zip(package, contents)
+                manifest = extract_zip(package, contents, on_stage)
             except ArchiveNeedsOriginal:
                 pass
+        _report(on_stage, "Saving files")
         if manifest is not None:
             package.unlink()
         label = file_component(Path(filename).stem)
@@ -314,12 +357,13 @@ def download_version(client, upload, destination, earlier, progress, mode=EXTRAC
         if previous is not None and previous.parent == destination:
             if not os.path.lexists(previous):
                 available_path = previous
-            elif matches_download(previous, current):
+            elif matches_download(previous, current, on_stage):
                 path = previous if manifest is not None else previous / filename
                 download = SavedDownload(path, checksum, manifest, current=True, replaced=True)
-                return replace_current(staging, previous, download, current, record)
+                return replace_current(staging, previous, download, current, record, on_stage)
             else:
                 preserved = True
+                _report(on_stage, "Saving files")
         for number in count(1):
             name = label if number == 1 else f"{label} ({number})"
             published = available_path or destination / name

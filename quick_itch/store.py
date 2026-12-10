@@ -261,21 +261,25 @@ class Store:
                 versions.append(version)
         return versions
 
-    def recover_downloads(self, account, asset):
+    def recover_downloads(self, account, asset, *, on_stage=None):
         with self.connect() as connection:
             rows = connection.execute("SELECT * FROM pending_replacements WHERE account = ? AND asset = ?",
                                       (account, asset)).fetchall()
         retained = []
         for row in rows:
+            if on_stage:
+                on_stage("Recovering previous download", 0, None)
             root, backup = Path(row["root"]), Path(row["backup"])
             if row["committed"]:
                 version = next((item for item in self.versions(account, asset)
                                 if item.current and item.upload == row["upload"]), None)
                 previous = None
-                if row["previous"] and version is not None and matches_download(root, version):
+                if row["previous"] and version is not None and matches_download(
+                    root, version, on_stage, stage="Verifying recovered files"
+                ):
                     previous = BackupFingerprint.from_json(row["previous"])
                 try:
-                    preserved = finish_backup(root, backup, previous)
+                    preserved = finish_backup(root, backup, previous, on_stage)
                 except (OSError, FileSafetyError):
                     retained.append(backup)
                 else:

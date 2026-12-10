@@ -1,12 +1,13 @@
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from functools import partial
 import logging
 import os
 from pathlib import Path
-from queue import Empty, SimpleQueue
 
 from keyring.errors import KeyringError
-from PySide6.QtCore import QTimer, Qt, QUrl
+from PySide6.QtCore import QLocale, QTimer, Qt, QUrl
 from PySide6.QtGui import QColor, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
@@ -111,7 +112,8 @@ class Window(QMainWindow):
         self.rows = []
         self.executor = ThreadPoolExecutor(max_workers=1)
         self.future = None
-        self.progress_queue = SimpleQueue()
+        # Keep only the latest worker update between UI repaints.
+        self.progress_updates = deque(maxlen=1)
         self.poll_timer = QTimer(self, interval=100)
         self.poll_timer.timeout.connect(self.poll_job)
         self.setWindowTitle(f"Quick Itch Updater {__version__}")
@@ -418,7 +420,8 @@ class Window(QMainWindow):
             self.status.setText("Enable tracking for a pack to check it for updates.")
             return
         self.pending.clear()
-        self.run_job("Checking tracked packs…", self.updater.check, (self.account,), self.checked)
+        check = partial(self.updater.check, on_stage=partial(self.report_progress, item="Pack"))
+        self.run_job("Checking tracked packs…", check, (self.account,), self.checked)
 
     def checked(self, result):
         self.pending = result.pending
@@ -554,15 +557,15 @@ class Window(QMainWindow):
 
     def start_downloads(self, selections):
         if selections:
-            self.run_job(f"Preparing {len(selections)} files…", self.updater.download_many,
-                         (self.account, selections, self.report_progress),
+            download = partial(self.updater.download_many, on_stage=self.report_progress)
+            self.run_job("Preparing downloads…", download, (self.account, selections),
                          lambda result: self.downloaded(result, selections))
 
     def retry_failed_downloads(self):
         self.start_downloads([(key[0], upload) for key, upload in self.failed_downloads.items()])
 
-    def report_progress(self, number, count, filename, received, total):
-        self.progress_queue.put((number, count, filename, received, total))
+    def report_progress(self, number, count, label, stage, completed, total, unit="bytes", *, item="File"):
+        self.progress_updates.append((item, number, count, label, stage, completed, total, unit))
 
     def downloaded(self, result, selections):
         for asset, upload in selections:
@@ -655,6 +658,7 @@ class Window(QMainWindow):
             return
         self.status.setText(text)
         self.done = done
+        self.progress_updates.clear()
         self.future = self.executor.submit(operation, *arguments)
         self.update_actions()
         self.progress.setRange(0, 0)
@@ -662,21 +666,24 @@ class Window(QMainWindow):
         self.poll_timer.start()
 
     def poll_job(self):
-        latest = None
-        while True:
-            try:
-                latest = self.progress_queue.get_nowait()
-            except Empty:
-                break
-        if latest is not None:
-            number, count, filename, received, total = latest
+        if self.progress_updates:
+            item, number, count, label, stage, completed, total, unit = self.progress_updates.pop()
+            status = f"{stage} · {item} {number} of {count} · {label}"
             if total:
+                percent = min(100, completed * 100 // total)
                 self.progress.setRange(0, 100)
-                self.progress.setValue(int(received * 100 / total))
+                self.progress.setValue(percent)
+                if unit == "entries":
+                    amount = f"{completed:,} of {total:,} entries"
+                else:
+                    locale = QLocale()
+                    amount = f"{locale.formattedDataSize(completed, 1)} of {locale.formattedDataSize(total, 1)}"
+                status += f" · {percent}% ({amount})"
             else:
                 self.progress.setRange(0, 0)
-            amount = f"{received:,} bytes" + (f" of {total:,}" if total else "")
-            self.status.setText(f"File {number} of {count} · {filename} · {amount}")
+                if completed:
+                    status += f" · {QLocale().formattedDataSize(completed, 1)}"
+            self.status.setText(status)
         if not self.future.done():
             return
         self.poll_timer.stop()

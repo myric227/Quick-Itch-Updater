@@ -1,5 +1,6 @@
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from functools import partial
 import logging
 from pathlib import Path
 import sqlite3
@@ -88,34 +89,50 @@ class Updater:
         base = Path(self.store.setting("download_root") or (Path.home() / "GameAssets"))
         return base / row.default_folder
 
-    def _check_asset(self, client, account, asset, retained_backups):
+    def _check_asset(self, client, account, asset, retained_backups, *, report=None):
+        if report:
+            report(asset.title, "Checking pack", 0, None)
+        recovery_progress = partial(report, asset.title) if report else None
         try:
-            retained_backups.extend(self.store.recover_downloads(account, asset.id))
+            retained_backups.extend(self.store.recover_downloads(account, asset.id, on_stage=recovery_progress))
         except OSError:
             raise FileSafetyError("Windows could not recover a previous download. Close files from this pack and retry.") from None
+        if report:
+            report(asset.title, "Checking itch.io", 0, None)
         uploads = client.uploads(asset)
         self.store.save_uploads(account, asset.id, uploads)
-        return self._pending(account, asset.id, uploads, checked=True)
+        return self._pending(account, asset.id, uploads, checked=True, report=report, title=asset.title)
 
     def change_upload_visibility(self, account, asset, visibility):
         self.store.set_upload_visibility(account, asset, visibility)
         return self._pending(account, asset, self.store.uploads(account, asset) or [])
 
-    def _pending(self, account, asset, uploads, *, checked=False):
+    def _pending(self, account, asset, uploads, *, checked=False, report=None, title=None):
+        if report:
+            report(title, "Checking saved files", 0, None)
         saved = {}
         missing = set()
         hidden = self.store.hidden_uploads(account, asset)
         visible = [upload for upload in uploads if upload.id not in hidden]
-        wanted = {upload.id: upload.revision for upload in visible}
         histories = upload_histories(uploads, self.store.versions(account, asset))
-        for upload_id, revision in wanted.items():
-            history = histories[upload_id]
+        for upload in visible:
+            revision = upload.revision
+            history = histories[upload.id]
             current = [version for version in history if version.current]
+            label = f"{title} · {upload.label}" if report else None
+
+            def report_entries(completed, total):
+                report(label, "Checking saved files", completed, total, "entries")
+
             for version in current or history:
-                if version.revision == revision and not version_available(version.path, version.manifest):
-                    missing.add((upload_id, revision))
+                if version.revision == revision and not version_available(
+                    version.path, version.manifest, report_entries if report else None
+                ):
+                    missing.add((upload.id, revision))
                 else:
-                    saved.setdefault(upload_id, {})[version.revision] = version.size
+                    saved.setdefault(upload.id, {})[version.revision] = version.size
+        if report:
+            report(title, "Updating pack status", 0, None)
         changes = pending_changes(visible, saved, missing)
         date = None
         if not uploads:
@@ -143,22 +160,30 @@ class Updater:
         self.store.set_status(account, asset, status, date, checked=checked)
         return changes
 
-    def check(self, account):
+    def check(self, account, on_stage=None):
         result = CheckResult()
         rows = self.store.library(account, tracked_only=True)
         if not rows:
             return result
         with self.client(account) as client:
-            for row in rows:
+            for index, row in enumerate(rows, 1):
+                report = partial(on_stage, index, len(rows)) if on_stage else None
                 try:
-                    result.pending[row.asset.id] = self._check_asset(client, account, row.asset, result.retained_backups)
+                    result.pending[row.asset.id] = self._check_asset(
+                        client, account, row.asset, result.retained_backups, report=report
+                    )
                 except (ItchError, FileSafetyError) as error:
                     self.store.set_status(account, row.asset.id, "Check failed")
                     result.errors.append((row.asset.title, str(error)))
                     LOGGER.warning("Update check failed for asset %d", row.asset.id)
         return result
 
-    def download_many(self, account, selections, progress):
+    def download_many(self, account, selections, progress=None, on_stage=None):
+        """Report transfer bytes via progress and all stages via on_stage.
+
+        Stage callbacks receive the file number, file count, label, stage, completed amount,
+        and total (None when unknown). Counts default to bytes; entry counts include the unit.
+        """
         result = DownloadResult()
         groups = {}
         for asset, upload in selections:
@@ -175,9 +200,12 @@ class Updater:
                     result.pending[asset] = {}
                     file_number += len(selected)
                     continue
+                report = partial(on_stage, file_number + 1, total_files) if on_stage else None
+                if report:
+                    report(row.asset.title, "Checking download folder", 0, None)
                 try:
                     destination = validate_destination(self.folder(row))
-                    changes = self._check_asset(client, account, row.asset, result.retained_backups)
+                    changes = self._check_asset(client, account, row.asset, result.retained_backups, report=report)
                 except (ItchError, FileSafetyError) as error:
                     result.errors.extend((upload.label, str(error)) for upload in selected.values())
                     result.retryable.extend((asset, upload) for upload in selected.values())
@@ -199,14 +227,22 @@ class Updater:
                         result.errors.append((selected_upload.label,
                                               "This file is hidden, is already saved, or changed on itch.io."))
                         continue
-                    progress(file_number, total_files, upload.label, 0, None)
+                    file_stage = partial(on_stage, file_number, total_files, upload.label) if on_stage else None
+
+                    def transfer_progress(received, total):
+                        if progress:
+                            progress(file_number, total_files, upload.label, received, total)
+                        if file_stage:
+                            file_stage("Downloading", received, total)
+
+                    transfer_progress(0, None)
                     try:
                         earlier = upload_histories(catalog, self.store.versions(account, asset))[upload.id]
                         predecessor = earlier[0] if earlier and earlier[0].upload != upload.id else None
                         download = download_version(
-                            client, upload, destination, earlier,
-                            lambda received, total: progress(file_number, total_files, upload.label, received, total),
-                            mode, record=DownloadRecord(self.store, account, asset, upload, predecessor),
+                            client, upload, destination, earlier, transfer_progress, mode,
+                            record=DownloadRecord(self.store, account, asset, upload, predecessor),
+                            on_stage=file_stage,
                         )
                     except (ItchError, FileSafetyError) as error:
                         message = str(error)
@@ -224,5 +260,7 @@ class Updater:
                         continue
                     result.errors.append((upload.label, message))
                     result.retryable.append((asset, upload))
-                result.pending[asset] = self._pending(account, asset, self.store.uploads(account, asset))
+                report = partial(on_stage, file_number, total_files) if on_stage else None
+                result.pending[asset] = self._pending(account, asset, self.store.uploads(account, asset),
+                                                      report=report, title=row.asset.title)
         return result
